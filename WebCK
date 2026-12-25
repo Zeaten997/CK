@@ -10,7 +10,7 @@
 // @grant        GM_setValue
 // @grant        GM_addValueChangeListener
 // @grant        GM_xmlhttpRequest
-// @connect      
+// @connect      *
 // ==/UserScript==
 
 (function () {
