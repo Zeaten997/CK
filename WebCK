@@ -1,0 +1,1126 @@
+// ==UserScript==
+// @name         京东网页版 Cookie 采集与呆呆面板同步
+// @namespace    https://jd.com/
+// @version      1.5.0
+// @description  多标签页共享采集京东 WEB Cookie，统一同步至呆呆面板，并自动执行网页签到中心
+// @match        https://www.jd.com/*
+// @run-at       document-idle
+// @grant        GM_cookie
+// @grant        GM_getValue
+// @grant        GM_setValue
+// @grant        GM_addValueChangeListener
+// @grant        GM_xmlhttpRequest
+// @connect      
+// ==/UserScript==
+
+(function () {
+    'use strict';
+
+    /************************************************************
+     * 1. 用户配置
+     ************************************************************/
+    const CONFIG = {
+        PANEL_URL: '面板地址，结尾不用/',
+
+        APP_KEY: 'APP_KEY',
+        APP_SECRET: 'APP_SECRET',
+
+        ENV_NAME: 'WEBJD_COOKIE',
+        ENV_REMARKS: '京东网页版多账号',
+
+        // 环境变量同步成功后自动执行的任务
+        TASK_NAME: '网页签到中心'
+    };
+
+    /************************************************************
+     * 2. 共享存储配置
+     ************************************************************/
+    const STORAGE_KEY = 'JD_WEB_COOKIE_ACCOUNTS_V14';
+    const LOCK_KEY = 'JD_WEB_COOKIE_LOCK_V14';
+
+    const TOKEN_KEY = 'JD_DD_TOKEN_V14';
+    const TOKEN_TIME_KEY = 'JD_DD_TOKEN_TIME_V14';
+
+    const TOKEN_VALID_MS = 23 * 60 * 60 * 1000;
+    const LOCK_TIMEOUT_MS = 15000;
+
+    const PANEL_ID = 'jd-web-cookie-panel-v14';
+
+    let accounts = [];
+    let busy = false;
+    let statusText = '等待操作';
+    let statusType = 'info';
+    let listenerId = null;
+
+    /************************************************************
+     * 3. 通用工具
+     ************************************************************/
+    const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+    function decodeText(value) {
+        if (!value) return '';
+
+        try {
+            return decodeURIComponent(value);
+        } catch (_) {
+            return value;
+        }
+    }
+
+    function getCookieValue(cookies, name) {
+        const item = cookies.find(c => c.name === name);
+        return item ? String(item.value || '') : '';
+    }
+
+    function getAccountName(cookies) {
+        const pin = getCookieValue(cookies, 'pin');
+        const pst = getCookieValue(cookies, '_pst');
+
+        return decodeText(pin || pst || '');
+    }
+
+    function normalizeCookieList(list) {
+        const map = new Map();
+
+        for (const item of (Array.isArray(list) ? list : [])) {
+            if (!item || !item.name || item.value === undefined) {
+                continue;
+            }
+
+            map.set(item.name, {
+                name: String(item.name),
+                value: String(item.value)
+            });
+        }
+
+        return Array.from(map.values());
+    }
+
+    function serializeCookies(list) {
+        return normalizeCookieList(list)
+            .map(item => `${item.name}=${item.value}`)
+            .join('; ');
+    }
+
+    function setStatus(message, type = 'info') {
+        statusText = message;
+        statusType = type;
+        renderStatus();
+    }
+
+    function renderStatus() {
+        const el = document.querySelector(`#${PANEL_ID} .jd-status`);
+        if (!el) return;
+
+        el.textContent = statusText;
+
+        const colors = {
+            info: '#2563eb',
+            success: '#16a34a',
+            error: '#dc2626',
+            warning: '#d97706'
+        };
+
+        el.style.color = colors[statusType] || colors.info;
+    }
+
+    function escapeHTML(value) {
+        return String(value).replace(/[&<>"']/g, char => ({
+            '&': '&amp;',
+            '<': '&lt;',
+            '>': '&gt;',
+            '"': '&quot;',
+            "'": '&#39;'
+        })[char]);
+    }
+
+    /************************************************************
+     * 4. GM Cookie API
+     ************************************************************/
+    function listCookies(details) {
+        return new Promise((resolve, reject) => {
+            let settled = false;
+
+            const done = (cookies, error) => {
+                if (settled) return;
+                settled = true;
+
+                if (error) {
+                    reject(error);
+                    return;
+                }
+
+                resolve(Array.isArray(cookies) ? cookies : []);
+            };
+
+            try {
+                const result = GM_cookie.list(details, done);
+
+                // 兼容返回 Promise 的实现
+                if (result && typeof result.then === 'function') {
+                    result.then(cookies => done(cookies))
+                        .catch(error => done([], error));
+                }
+            } catch (error) {
+                done([], error);
+            }
+
+            setTimeout(() => {
+                if (!settled) {
+                    settled = true;
+                    reject(new Error('读取 Cookie 超时，请检查 Tampermonkey 权限'));
+                }
+            }, 12000);
+        });
+    }
+
+    async function captureJDCookies() {
+        if (typeof GM_cookie === 'undefined' || !GM_cookie.list) {
+            throw new Error('当前 Tampermonkey 不支持 GM_cookie API');
+        }
+
+        // 读取 www.jd.com 下的 Cookie
+        const baseCookies = await listCookies({
+            url: 'https://www.jd.com/'
+        });
+
+        // 单独读取 thor，确保 HttpOnly Cookie 被纳入
+        const thorCookies = await listCookies({
+            name: 'thor'
+        });
+
+        const merged = normalizeCookieList([
+            ...baseCookies,
+            ...thorCookies
+        ]);
+
+        const account = getAccountName(merged);
+
+        if (!account) {
+            throw new Error('未能识别账号：没有找到 pin 或 _pst');
+        }
+
+        const thor = getCookieValue(merged, 'thor');
+
+        if (!thor) {
+            throw new Error('没有读取到 thor，无法采集完整登录 CK');
+        }
+
+        const cookie = serializeCookies(merged);
+
+        if (!cookie) {
+            throw new Error('Cookie 内容为空');
+        }
+
+        return {
+            account,
+            cookie,
+            count: merged.length,
+            hasThor: true,
+            updated: Date.now()
+        };
+    }
+
+    /************************************************************
+     * 5. 多标签页共享存储及写入锁
+     ************************************************************/
+    function makeLockToken() {
+        return [
+            Date.now(),
+            Math.random().toString(36).slice(2),
+            Math.random().toString(36).slice(2)
+        ].join('_');
+    }
+
+    async function acquireLock() {
+        const token = makeLockToken();
+        const deadline = Date.now() + 10000;
+
+        while (Date.now() < deadline) {
+            const current = GM_getValue(LOCK_KEY, null);
+            const now = Date.now();
+
+            if (!current || !current.expires || current.expires < now) {
+                GM_setValue(LOCK_KEY, {
+                    token,
+                    expires: now + LOCK_TIMEOUT_MS
+                });
+
+                await sleep(100);
+
+                const check = GM_getValue(LOCK_KEY, null);
+
+                if (check && check.token === token) {
+                    return token;
+                }
+            }
+
+            await sleep(120 + Math.floor(Math.random() * 100));
+        }
+
+        throw new Error('共享数据正在被其他标签页操作，请稍后重试');
+    }
+
+    function releaseLock(token) {
+        const current = GM_getValue(LOCK_KEY, null);
+
+        if (current && current.token === token) {
+            GM_setValue(LOCK_KEY, null);
+        }
+    }
+
+    async function withStorageLock(callback) {
+        const token = await acquireLock();
+
+        try {
+            return await callback();
+        } finally {
+            releaseLock(token);
+        }
+    }
+
+    function loadAccounts() {
+        const data = GM_getValue(STORAGE_KEY, []);
+        return Array.isArray(data) ? data : [];
+    }
+
+    function refreshAccounts() {
+        accounts = loadAccounts();
+        renderAccounts();
+    }
+
+    async function saveAccount(record) {
+        await withStorageLock(async () => {
+            const current = loadAccounts();
+
+            const index = current.findIndex(
+                item => item.account === record.account
+            );
+
+            if (index >= 0) {
+                current[index] = record;
+            } else {
+                current.push(record);
+            }
+
+            current.sort((a, b) => a.updated - b.updated);
+
+            GM_setValue(STORAGE_KEY, current);
+
+            accounts = current;
+        });
+
+        refreshAccounts();
+    }
+
+    async function deleteAccount(account) {
+        await withStorageLock(async () => {
+            const current = loadAccounts().filter(
+                item => item.account !== account
+            );
+
+            GM_setValue(STORAGE_KEY, current);
+            accounts = current;
+        });
+
+        refreshAccounts();
+        setStatus(`已删除账号：${account}`, 'success');
+    }
+
+    async function clearAccounts() {
+        await withStorageLock(async () => {
+            GM_setValue(STORAGE_KEY, []);
+            accounts = [];
+        });
+
+        refreshAccounts();
+        setStatus('本地采集列表已清空', 'success');
+    }
+
+    /************************************************************
+     * 6. 多标签页数据变化监听
+     ************************************************************/
+    function startStorageListener() {
+        if (typeof GM_addValueChangeListener !== 'function') {
+            setStatus('当前版本不支持跨标签页自动监听，请刷新页面', 'warning');
+            return;
+        }
+
+        if (listenerId !== null) return;
+
+        listenerId = GM_addValueChangeListener(
+            STORAGE_KEY,
+            function (key, oldValue, newValue, remote) {
+                if (remote) {
+                    refreshAccounts();
+                    setStatus('已同步其他标签页的采集数据', 'success');
+                }
+            }
+        );
+    }
+
+    /************************************************************
+     * 7. HTTP 请求
+     ************************************************************/
+    function request(options) {
+        return new Promise((resolve, reject) => {
+            GM_xmlhttpRequest({
+                ...options,
+
+                onload(response) {
+                    let data;
+
+                    try {
+                        data = JSON.parse(response.responseText || '{}');
+                    } catch (_) {
+                        reject(new Error(
+                            `HTTP ${response.status}：服务器返回内容不是有效 JSON`
+                        ));
+                        return;
+                    }
+
+                    if (response.status < 200 || response.status >= 300) {
+                        const message =
+                            data.message ||
+                            data.msg ||
+                            response.responseText ||
+                            '未知错误';
+
+                        reject(new Error(
+                            `HTTP ${response.status}：${message}`
+                        ));
+                        return;
+                    }
+
+                    resolve(data);
+                },
+
+                onerror() {
+                    reject(new Error('网络请求失败，请检查网络和面板地址'));
+                },
+
+                ontimeout() {
+                    reject(new Error('请求超时'));
+                },
+
+                timeout: 20000
+            });
+        });
+    }
+
+    function apiRequest(method, path, token, body) {
+        const options = {
+            method,
+            url: CONFIG.PANEL_URL + path,
+            headers: {
+                'Authorization': `Bearer ${token}`,
+                'Content-Type': 'application/json'
+            }
+        };
+
+        if (body !== undefined) {
+            options.data = JSON.stringify(body);
+        }
+
+        return request(options);
+    }
+
+    /************************************************************
+     * 8. 获取呆呆面板 Token
+     ************************************************************/
+    async function getToken(force = false) {
+        const cachedToken = GM_getValue(TOKEN_KEY, '');
+        const cachedTime = GM_getValue(TOKEN_TIME_KEY, 0);
+
+        if (
+            !force &&
+            cachedToken &&
+            Date.now() - cachedTime < TOKEN_VALID_MS
+        ) {
+            return cachedToken;
+        }
+
+        if (
+            !CONFIG.APP_KEY ||
+            !CONFIG.APP_SECRET ||
+            CONFIG.APP_KEY.includes('请填写')
+        ) {
+            throw new Error('请先填写代码顶部的 AppKey 和 AppSecret');
+        }
+
+        const result = await request({
+            method: 'POST',
+            url: CONFIG.PANEL_URL + '/api/open-api/token',
+            headers: {
+                'Content-Type': 'application/json'
+            },
+            data: JSON.stringify({
+                app_key: CONFIG.APP_KEY,
+                app_secret: CONFIG.APP_SECRET
+            })
+        });
+
+        const token =
+            result?.data?.access_token ||
+            result?.access_token ||
+            '';
+
+        if (!token) {
+            throw new Error(
+                'Token 获取失败：' + (result.message || '没有返回 access_token')
+            );
+        }
+
+        GM_setValue(TOKEN_KEY, token);
+        GM_setValue(TOKEN_TIME_KEY, Date.now());
+
+        return token;
+    }
+
+    /************************************************************
+     * 9. 面板环境变量数据处理
+     ************************************************************/
+    function extractEnvList(result) {
+        const candidates = [
+            result?.data,
+            result?.data?.data,
+            result?.data?.list,
+            result?.data?.items,
+            result?.list,
+            result?.items
+        ];
+
+        for (const item of candidates) {
+            if (Array.isArray(item)) {
+                return item;
+            }
+        }
+
+        return [];
+    }
+
+    async function getEnvList(token) {
+        const result = await apiRequest(
+            'GET',
+            `/api/envs?names=${encodeURIComponent(CONFIG.ENV_NAME)}&all=true`,
+            token
+        );
+
+        return extractEnvList(result).filter(
+            item => item.name === CONFIG.ENV_NAME
+        );
+    }
+
+    function isEnvEnabled(env) {
+        return env.enabled === true ||
+            env.enabled === 1 ||
+            env.enabled === '1';
+    }
+
+    /************************************************************
+     * 10. 按名称执行呆呆面板任务
+     ************************************************************/
+    async function runNamedTask(token) {
+        try {
+            return await apiRequest(
+                'POST',
+                '/api/tasks/run-by-name',
+                token,
+                {
+                    name: CONFIG.TASK_NAME
+                }
+            );
+
+        } catch (error) {
+            // Token 失效时重新获取，再尝试一次
+            if (String(error.message).includes('401')) {
+                const newToken = await getToken(true);
+
+                return await apiRequest(
+                    'POST',
+                    '/api/tasks/run-by-name',
+                    newToken,
+                    {
+                        name: CONFIG.TASK_NAME
+                    }
+                );
+            }
+
+            throw error;
+        }
+    }
+
+    /************************************************************
+     * 11. 同步全部账号到呆呆面板
+     ************************************************************/
+    async function syncAll() {
+        if (busy) return;
+
+        refreshAccounts();
+
+        if (!accounts.length) {
+            setStatus('没有可同步的账号，请先采集京东账号', 'warning');
+            return;
+        }
+
+        const invalid = accounts.find(
+            item => !item.account ||
+                !item.cookie ||
+                !item.cookie.includes('thor=')
+        );
+
+        if (invalid) {
+            setStatus(
+                `账号 ${invalid.account} 的 Cookie 不完整，已取消同步`,
+                'error'
+            );
+            return;
+        }
+
+        busy = true;
+        updateButtons();
+
+        try {
+            /****************************************************
+             * 第一步：获取 Token
+             ****************************************************/
+            setStatus('正在获取呆呆面板 Token……', 'info');
+
+            let token = await getToken();
+
+            const cookieValue = accounts
+                .map(item => item.cookie)
+                .join('&');
+
+            const body = {
+                name: CONFIG.ENV_NAME,
+                value: cookieValue,
+                remarks: CONFIG.ENV_REMARKS,
+                enabled: true
+            };
+
+            /****************************************************
+             * 第二步：查询环境变量
+             ****************************************************/
+            setStatus('正在查询面板环境变量……', 'info');
+
+            let envList;
+
+            try {
+                envList = await getEnvList(token);
+
+            } catch (error) {
+                if (String(error.message).includes('401')) {
+                    token = await getToken(true);
+                    envList = await getEnvList(token);
+                } else {
+                    throw error;
+                }
+            }
+
+            if (envList.length > 1) {
+                throw new Error(
+                    `面板中存在 ${envList.length} 个同名 ${CONFIG.ENV_NAME}，请先处理重复变量`
+                );
+            }
+
+            /****************************************************
+             * 第三步：创建或更新环境变量
+             ****************************************************/
+            if (envList.length === 1) {
+                const env = envList[0];
+
+                if (!env.id) {
+                    throw new Error(
+                        '查询到环境变量，但没有返回环境变量 ID'
+                    );
+                }
+
+                setStatus('正在更新 WEBJD_COOKIE……', 'info');
+
+                try {
+                    await apiRequest(
+                        'PUT',
+                        `/api/envs/${env.id}`,
+                        token,
+                        body
+                    );
+
+                } catch (error) {
+                    if (String(error.message).includes('401')) {
+                        token = await getToken(true);
+
+                        await apiRequest(
+                            'PUT',
+                            `/api/envs/${env.id}`,
+                            token,
+                            body
+                        );
+                    } else {
+                        throw error;
+                    }
+                }
+
+                if (!isEnvEnabled(env)) {
+                    setStatus('正在启用 WEBJD_COOKIE……', 'info');
+
+                    await apiRequest(
+                        'PUT',
+                        `/api/envs/${env.id}/enable`,
+                        token
+                    );
+                }
+
+            } else {
+                setStatus(
+                    '面板中没有 WEBJD_COOKIE，正在创建……',
+                    'info'
+                );
+
+                await apiRequest(
+                    'POST',
+                    '/api/envs',
+                    token,
+                    body
+                );
+            }
+
+            /****************************************************
+             * 第四步：回读验证环境变量
+             ****************************************************/
+            setStatus(
+                '环境变量操作已返回成功，正在回读验证……',
+                'info'
+            );
+
+            let verifyList;
+
+            try {
+                verifyList = await getEnvList(token);
+
+            } catch (error) {
+                if (String(error.message).includes('401')) {
+                    token = await getToken(true);
+                    verifyList = await getEnvList(token);
+                } else {
+                    throw error;
+                }
+            }
+
+            if (verifyList.length !== 1) {
+                throw new Error(
+                    '回读验证失败：环境变量数量不正确'
+                );
+            }
+
+            const verified = verifyList[0];
+
+            if (verified.value !== cookieValue) {
+                throw new Error(
+                    '回读验证失败：面板中的 Cookie 内容与本地不一致'
+                );
+            }
+
+            /****************************************************
+             * 第五步：环境变量成功后，自动执行任务
+             ****************************************************/
+            setStatus(
+                `WEBJD_COOKIE 同步成功，已验证 ${accounts.length} 个账号。正在执行任务「${CONFIG.TASK_NAME}」……`,
+                'success'
+            );
+
+            try {
+                const taskResult = await runNamedTask(token);
+
+                console.log(
+                    '[JD_WEB_COOKIE_V1.5] 任务执行返回：',
+                    taskResult
+                );
+
+                const taskMessage =
+                    taskResult?.message ||
+                    taskResult?.msg ||
+                    '任务执行请求已被面板接受';
+
+                setStatus(
+                    `全部成功！WEBJD_COOKIE 已同步并验证（${accounts.length} 个账号）；任务「${CONFIG.TASK_NAME}」提交成功。${taskMessage}`,
+                    'success'
+                );
+
+            } catch (taskError) {
+                console.error(
+                    '[JD_WEB_COOKIE_V1.5] 任务执行失败：',
+                    taskError
+                );
+
+                setStatus(
+                    `环境变量同步成功，但任务「${CONFIG.TASK_NAME}」执行失败：${taskError.message}`,
+                    'error'
+                );
+            }
+
+        } catch (error) {
+            console.error(
+                '[JD_WEB_COOKIE_V1.5] 同步失败：',
+                error
+            );
+
+            setStatus(
+                '同步失败：' + error.message,
+                'error'
+            );
+
+        } finally {
+            busy = false;
+            updateButtons();
+        }
+    }
+
+    /************************************************************
+     * 12. 采集当前账号
+     ************************************************************/
+    async function captureCurrent() {
+        if (busy) return;
+
+        busy = true;
+        updateButtons();
+
+        try {
+            setStatus(
+                '正在读取当前京东账号 Cookie……',
+                'info'
+            );
+
+            const record = await captureJDCookies();
+
+            setStatus(
+                `已识别账号 ${record.account}，正在保存……`,
+                'info'
+            );
+
+            await saveAccount(record);
+
+            setStatus(
+                `采集成功：${record.account}`,
+                'success'
+            );
+
+        } catch (error) {
+            console.error(
+                '[JD_WEB_COOKIE_V1.5] 采集失败：',
+                error
+            );
+
+            setStatus(
+                '采集失败：' + error.message,
+                'error'
+            );
+
+        } finally {
+            busy = false;
+            updateButtons();
+        }
+    }
+
+    /************************************************************
+     * 13. 页面 UI
+     ************************************************************/
+    function createPanel() {
+        if (document.getElementById(PANEL_ID)) return;
+
+        const panel = document.createElement('div');
+        panel.id = PANEL_ID;
+
+        panel.innerHTML = `
+            <div class="jd-head">
+                <div class="jd-title">京东 WEB Cookie 采集器 V1.5</div>
+                <button class="jd-close" type="button">×</button>
+            </div>
+
+            <div class="jd-status">等待操作</div>
+
+            <div class="jd-actions">
+                <button class="jd-capture" type="button">
+                    ① 采集当前账号
+                </button>
+
+                <button class="jd-sync" type="button">
+                    ② 同步全部账号到呆呆面板
+                </button>
+            </div>
+
+            <div class="jd-summary">
+                已采集账号：<b class="jd-count">0</b>
+            </div>
+
+            <div class="jd-list"></div>
+
+            <div class="jd-footer">
+                <button class="jd-clear" type="button">
+                    清空本地账号列表
+                </button>
+            </div>
+        `;
+
+        const style = document.createElement('style');
+
+        style.textContent = `
+            #${PANEL_ID} {
+                position: fixed;
+                z-index: 2147483647;
+                right: 18px;
+                bottom: 18px;
+                width: 360px;
+                max-height: 78vh;
+                overflow: hidden;
+                display: flex;
+                flex-direction: column;
+                background: #fff;
+                color: #222;
+                border: 1px solid #d7dce2;
+                border-radius: 12px;
+                box-shadow: 0 5px 28px rgba(0,0,0,.22);
+                font: 13px/1.5 Arial, "Microsoft YaHei", sans-serif;
+            }
+
+            #${PANEL_ID} * {
+                box-sizing: border-box;
+            }
+
+            #${PANEL_ID} .jd-head {
+                display: flex;
+                align-items: center;
+                justify-content: space-between;
+                padding: 11px 13px;
+                background: #f4f6f8;
+                border-bottom: 1px solid #e5e7eb;
+            }
+
+            #${PANEL_ID} .jd-title {
+                font-size: 14px;
+                font-weight: bold;
+            }
+
+            #${PANEL_ID} button {
+                border: 0;
+                border-radius: 6px;
+                cursor: pointer;
+                padding: 8px 10px;
+                font-size: 12px;
+            }
+
+            #${PANEL_ID} button:disabled {
+                opacity: .55;
+                cursor: not-allowed;
+            }
+
+            #${PANEL_ID} .jd-close {
+                background: transparent;
+                font-size: 21px;
+                padding: 0 5px;
+            }
+
+            #${PANEL_ID} .jd-status {
+                margin: 10px 12px 5px;
+                min-height: 20px;
+                overflow-wrap: anywhere;
+            }
+
+            #${PANEL_ID} .jd-actions {
+                display: grid;
+                gap: 7px;
+                padding: 7px 12px;
+            }
+
+            #${PANEL_ID} .jd-capture {
+                color: white;
+                background: #2563eb;
+            }
+
+            #${PANEL_ID} .jd-sync {
+                color: white;
+                background: #16a34a;
+            }
+
+            #${PANEL_ID} .jd-summary {
+                padding: 7px 12px;
+                background: #f7f8fa;
+                border-top: 1px solid #eee;
+                border-bottom: 1px solid #eee;
+            }
+
+            #${PANEL_ID} .jd-list {
+                overflow-y: auto;
+                padding: 5px 12px;
+                min-height: 50px;
+                max-height: 340px;
+            }
+
+            #${PANEL_ID} .jd-account {
+                display: flex;
+                align-items: center;
+                justify-content: space-between;
+                gap: 8px;
+                padding: 9px 0;
+                border-bottom: 1px solid #eee;
+            }
+
+            #${PANEL_ID} .jd-account-info {
+                min-width: 0;
+                overflow-wrap: anywhere;
+            }
+
+            #${PANEL_ID} .jd-account-name {
+                font-weight: bold;
+                font-size: 13px;
+            }
+
+            #${PANEL_ID} .jd-account-meta {
+                color: #777;
+                font-size: 11px;
+                margin-top: 3px;
+            }
+
+            #${PANEL_ID} .jd-delete {
+                flex-shrink: 0;
+                color: #dc2626;
+                background: #fee2e2;
+            }
+
+            #${PANEL_ID} .jd-empty {
+                color: #888;
+                text-align: center;
+                padding: 20px 5px;
+            }
+
+            #${PANEL_ID} .jd-footer {
+                padding: 9px 12px;
+                border-top: 1px solid #eee;
+                text-align: right;
+            }
+
+            #${PANEL_ID} .jd-clear {
+                background: #f1f1f1;
+                color: #555;
+            }
+        `;
+
+        document.documentElement.appendChild(style);
+        document.documentElement.appendChild(panel);
+
+        panel.querySelector('.jd-capture').addEventListener(
+            'click',
+            captureCurrent
+        );
+
+        panel.querySelector('.jd-sync').addEventListener(
+            'click',
+            syncAll
+        );
+
+        panel.querySelector('.jd-clear').addEventListener(
+            'click',
+            clearAccounts
+        );
+
+        panel.querySelector('.jd-close').addEventListener(
+            'click',
+            () => panel.remove()
+        );
+
+        panel.querySelector('.jd-list').addEventListener(
+            'click',
+            async event => {
+                const button = event.target.closest('[data-delete]');
+
+                if (!button) return;
+
+                const account = button.getAttribute('data-delete');
+
+                await deleteAccount(account);
+            }
+        );
+
+        refreshAccounts();
+        renderStatus();
+    }
+
+    /************************************************************
+     * 14. 渲染账号列表
+     ************************************************************/
+    function renderAccounts() {
+        const panel = document.getElementById(PANEL_ID);
+
+        if (!panel) return;
+
+        const list = panel.querySelector('.jd-list');
+        const count = panel.querySelector('.jd-count');
+
+        count.textContent = String(accounts.length);
+
+        if (!accounts.length) {
+            list.innerHTML =
+                '<div class="jd-empty">尚未采集账号</div>';
+
+            return;
+        }
+
+        list.innerHTML = accounts.map(item => {
+            const time = new Date(item.updated).toLocaleString();
+
+            return `
+                <div class="jd-account">
+                    <div class="jd-account-info">
+                        <div class="jd-account-name">
+                            ${escapeHTML(item.account)}
+                        </div>
+
+                        <div class="jd-account-meta">
+                            更新：${escapeHTML(time)}
+                        </div>
+                    </div>
+
+                    <button
+                        class="jd-delete"
+                        type="button"
+                        data-delete="${escapeHTML(item.account)}"
+                    >删除</button>
+                </div>
+            `;
+        }).join('');
+    }
+
+    function updateButtons() {
+        const panel = document.getElementById(PANEL_ID);
+
+        if (!panel) return;
+
+        panel.querySelector('.jd-capture').disabled = busy;
+        panel.querySelector('.jd-sync').disabled = busy;
+        panel.querySelector('.jd-clear').disabled = busy;
+    }
+
+    /************************************************************
+     * 15. 初始化
+     ************************************************************/
+    function init() {
+        createPanel();
+
+        startStorageListener();
+
+        refreshAccounts();
+
+        console.log('[JD_WEB_COOKIE_V1.5] 初始化完成');
+    }
+
+    if (document.readyState === 'loading') {
+        document.addEventListener(
+            'DOMContentLoaded',
+            init,
+            { once: true }
+        );
+    } else {
+        init();
+    }
+
+})();
