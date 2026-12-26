@@ -1,8 +1,9 @@
 // ==UserScript==
 // @name         京东网页版 Cookie 采集与呆呆面板同步
 // @namespace    https://jd.com/
-// @version      1.5.0
-// @description  多标签页共享采集京东 WEB Cookie，统一同步至呆呆面板，并自动执行网页签到中心
+// @version      1.6.0
+// @description  多标签页共享采集京东 WEB Cookie，统一同步至呆呆面板，并自动执行指定任务
+// @author       ChatGPT
 // @match        https://www.jd.com/*
 // @run-at       document-idle
 // @grant        GM_cookie
@@ -20,16 +21,18 @@
      * 1. 用户配置
      ************************************************************/
     const CONFIG = {
-        PANEL_URL: '面板地址，结尾不用/',
+        PANEL_URL: '结尾不用/',
 
-        APP_KEY: 'APP_KEY',
-        APP_SECRET: 'APP_SECRET',
+        APP_KEY: '6',
+        APP_SECRET: '',
 
         ENV_NAME: 'WEBJD_COOKIE',
         ENV_REMARKS: '京东网页版多账号',
 
-        // 环境变量同步成功后自动执行的任务
-        TASK_NAME: '网页签到中心'
+        // 环境变量同步成功后自动执行的任务（按顺序提交）
+        // 名称必须与面板中完全一致，多个任务用逗号分隔，例如：
+        // TASK_NAMES: ['网页签到中心', '任务二', '任务三']
+        TASK_NAMES: ['网页签到中心']
     };
 
     /************************************************************
@@ -520,34 +523,52 @@
     /************************************************************
      * 10. 按名称执行呆呆面板任务
      ************************************************************/
-    async function runNamedTask(token) {
+    async function runNamedTask(token, name) {
+        const send = currentToken => apiRequest(
+            'POST',
+            '/api/tasks/run-by-name',
+            currentToken,
+            { name }
+        );
+
         try {
-            return await apiRequest(
-                'POST',
-                '/api/tasks/run-by-name',
-                token,
-                {
-                    name: CONFIG.TASK_NAME
-                }
-            );
+            return await send(token);
 
         } catch (error) {
             // Token 失效时重新获取，再尝试一次
-            if (String(error.message).includes('401')) {
-                const newToken = await getToken(true);
-
-                return await apiRequest(
-                    'POST',
-                    '/api/tasks/run-by-name',
-                    newToken,
-                    {
-                        name: CONFIG.TASK_NAME
-                    }
-                );
+            if (String(error.message).startsWith('HTTP 401')) {
+                return await send(await getToken(true));
             }
 
             throw error;
         }
+    }
+
+    // 逐个提交任务，某个失败不影响后面的任务
+    async function runAllTasks() {
+        const names = [...new Set(
+            CONFIG.TASK_NAMES.map(name => name.trim()).filter(Boolean)
+        )];
+
+        const succeeded = [];
+        const failed = [];
+
+        for (const name of names) {
+            setStatus(`正在提交任务「${name}」……`, 'info');
+
+            try {
+                const result = await runNamedTask(await getToken(), name);
+
+                console.log(`[JD_WEB_COOKIE_V1.6] 任务「${name}」返回：`, result);
+                succeeded.push(name);
+
+            } catch (error) {
+                console.error(`[JD_WEB_COOKIE_V1.6] 任务「${name}」失败：`, error);
+                failed.push(`「${name}」${error.message}`);
+            }
+        }
+
+        return { total: names.length, succeeded, failed };
     }
 
     /************************************************************
@@ -724,44 +745,27 @@
             /****************************************************
              * 第五步：环境变量成功后，自动执行任务
              ****************************************************/
-            setStatus(
-                `WEBJD_COOKIE 同步成功，已验证 ${accounts.length} 个账号。正在执行任务「${CONFIG.TASK_NAME}」……`,
-                'success'
-            );
+            const { total, succeeded, failed } = await runAllTasks();
 
-            try {
-                const taskResult = await runNamedTask(token);
+            const lines = [
+                `WEBJD_COOKIE 已同步并验证（${accounts.length} 个账号）`,
+                total
+                    ? `任务提交成功 ${succeeded.length}/${total}`
+                    : '未配置任务'
+            ];
 
-                console.log(
-                    '[JD_WEB_COOKIE_V1.5] 任务执行返回：',
-                    taskResult
-                );
-
-                const taskMessage =
-                    taskResult?.message ||
-                    taskResult?.msg ||
-                    '任务执行请求已被面板接受';
-
-                setStatus(
-                    `全部成功！WEBJD_COOKIE 已同步并验证（${accounts.length} 个账号）；任务「${CONFIG.TASK_NAME}」提交成功。${taskMessage}`,
-                    'success'
-                );
-
-            } catch (taskError) {
-                console.error(
-                    '[JD_WEB_COOKIE_V1.5] 任务执行失败：',
-                    taskError
-                );
-
-                setStatus(
-                    `环境变量同步成功，但任务「${CONFIG.TASK_NAME}」执行失败：${taskError.message}`,
-                    'error'
-                );
+            if (failed.length) {
+                lines.push('失败：', ...failed);
             }
+
+            setStatus(
+                lines.join('\n'),
+                failed.length ? 'error' : 'success'
+            );
 
         } catch (error) {
             console.error(
-                '[JD_WEB_COOKIE_V1.5] 同步失败：',
+                '[JD_WEB_COOKIE_V1.6] 同步失败：',
                 error
             );
 
@@ -807,7 +811,7 @@
 
         } catch (error) {
             console.error(
-                '[JD_WEB_COOKIE_V1.5] 采集失败：',
+                '[JD_WEB_COOKIE_V1.6] 采集失败：',
                 error
             );
 
@@ -924,6 +928,7 @@
                 margin: 10px 12px 5px;
                 min-height: 20px;
                 overflow-wrap: anywhere;
+                white-space: pre-line;
             }
 
             #${PANEL_ID} .jd-actions {
@@ -1110,7 +1115,7 @@
 
         refreshAccounts();
 
-        console.log('[JD_WEB_COOKIE_V1.5] 初始化完成');
+        console.log('[JD_WEB_COOKIE_V1.6] 初始化完成');
     }
 
     if (document.readyState === 'loading') {
